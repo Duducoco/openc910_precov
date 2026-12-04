@@ -40,7 +40,7 @@ def write_compressed(path, *parts):
 
 def executable_digest(path):
     digest = hashlib.sha256()
-    with path.open('rb') as stream:
+    with Path(path).open('rb') as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(block)
     return digest.hexdigest()
@@ -125,34 +125,30 @@ def capture_identity(points, vdb):
 
 
 def capture_index(points, vdb, cache):
-    if cache is None:
-        return load_index(points), vdb.fingerprint()
-
-    identity = capture_identity(points, vdb)
-    try:
-        saved = json.loads(cache.read_bytes())
-    except (FileNotFoundError, ValueError):
-        saved = None
-    if isinstance(saved, dict) and saved.get('identity') == identity and isinstance(saved.get('index'), dict):
-        index = saved['index']
-        if index.get('version') == VERSION and 'layout_id' in index:
-            return index, index['layout_id']
+    if cache is not None:
+        identity = capture_identity(points, vdb)
+        try:
+            saved = json.loads(cache.read_bytes())
+        except (FileNotFoundError, ValueError):
+            saved = None
+        if isinstance(saved, dict) and saved.get('identity') == identity and isinstance(saved.get('index'), dict):
+            index = saved['index']
+            if index.get('version') == VERSION and 'layout_id' in index:
+                return index, index['layout_id']
 
     index = load_index(points)
     fingerprint = vdb.fingerprint()
     if fingerprint != index['layout_id']:
         raise ValueError(f'{vdb.root}: VDB layout does not match the point table')
-    if identity != capture_identity(points, Vdb(vdb.root)):
-        raise ValueError(f'{vdb.root}: coverage inputs changed during validation')
-
-    with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as temporary:
-        pending = Path(temporary.name)
-        try:
-            temporary.write(json_bytes({'identity': identity, 'index': index}))
-            temporary.close()
-            os.replace(pending, cache)
-        finally:
-            pending.unlink(missing_ok=True)
+    if cache is not None:
+        with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as temporary:
+            pending = Path(temporary.name)
+            try:
+                temporary.write(json_bytes({'identity': identity, 'index': index}))
+                temporary.close()
+                os.replace(pending, cache)
+            finally:
+                pending.unlink(missing_ok=True)
     return index, fingerprint
 
 
