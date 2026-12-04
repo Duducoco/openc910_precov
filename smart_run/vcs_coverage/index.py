@@ -119,10 +119,47 @@ def bitmap_string(value, index):
     return format(value, f'0{index["bit_count"]}b') if index['bit_count'] else ''
 
 
-def native_vectors(vdb, test, index, *, merged=False):
+def capture_identity(points, vdb):
+    files = [(str(path.relative_to(vdb.root)), executable_digest(path)) for path in vdb.static_files]
+    return hashlib.sha256(json_bytes(['capture-v1', executable_digest(points), files])).hexdigest()
+
+
+def capture_index(points, vdb, cache):
+    if cache is None:
+        return load_index(points), vdb.fingerprint()
+
+    identity = capture_identity(points, vdb)
+    try:
+        saved = json.loads(cache.read_bytes())
+    except (FileNotFoundError, ValueError):
+        saved = None
+    if isinstance(saved, dict) and saved.get('identity') == identity and isinstance(saved.get('index'), dict):
+        index = saved['index']
+        if index.get('version') == VERSION and 'layout_id' in index:
+            return index, index['layout_id']
+
+    index = load_index(points)
+    fingerprint = vdb.fingerprint()
+    if fingerprint != index['layout_id']:
+        raise ValueError(f'{vdb.root}: VDB layout does not match the point table')
+    if identity != capture_identity(points, Vdb(vdb.root)):
+        raise ValueError(f'{vdb.root}: coverage inputs changed during validation')
+
+    with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as temporary:
+        pending = Path(temporary.name)
+        try:
+            temporary.write(json_bytes({'identity': identity, 'index': index}))
+            temporary.close()
+            os.replace(pending, cache)
+        finally:
+            pending.unlink(missing_ok=True)
+    return index, fingerprint
+
+
+def native_vectors(vdb, test, index, *, merged=False, layout_id=None):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', test) or test in ('.', '..'):
         raise ValueError(f'Invalid VCS test name {test!r}')
-    if vdb.fingerprint() != index['layout_id']:
+    if (vdb.fingerprint() if layout_id is None else layout_id) != index['layout_id']:
         raise ValueError(f'{vdb.root}: VDB layout does not match the point table')
     per_metric = {metric: vdb.hits(test, metric) for metric in METRICS}
     for metric, module, instance, shape, checksum, width, offset in index['groups']:
@@ -141,8 +178,9 @@ def native_vectors(vdb, test, index, *, merged=False):
 
 
 def capture(args):
-    index = load_index(args.points)
-    bits = ''.join(row[-1] for row in native_vectors(Vdb(args.vdb), args.test, index))
+    vdb = Vdb(args.vdb)
+    index, layout_id = capture_index(args.points, vdb, getattr(args, 'cache', None))
+    bits = ''.join(row[-1] for row in native_vectors(vdb, args.test, index, layout_id=layout_id))
     write_bitmap(args.output, index, int(bits or '0', 2))
     print(f'{len(bits):,} points, {bits.count("1"):,} hits in {args.output}')
 
@@ -284,6 +322,7 @@ def main():
     export.add_argument('vdb', type=Path)
     export.add_argument('test')
     export.add_argument('output', type=Path)
+    export.add_argument('--cache', type=Path, help='reuse validated point-table data for unchanged inputs')
     export.set_defaults(action=capture)
     union = commands.add_parser('merge', help='take the bitwise union of compatible bitmaps')
     union.add_argument('points', type=Path)
